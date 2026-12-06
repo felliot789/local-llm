@@ -1,0 +1,19 @@
+[Unit]
+Description=Qwen4 Q5 llama-server
+After=network.target
+
+[Service]
+User=civo
+EnvironmentFile=/etc/qwen4/qwen4.env
+RuntimeDirectory=qwen4-q5
+RuntimeDirectoryMode=0700
+WorkingDirectory=/run/qwen4-q5
+ExecStart=/usr/bin/bash /opt/local-llm/vps/civo/qwen4/run-qwen4.sh
+MemoryHigh=30G
+MemoryMax=32G
+MemorySwapMax=2G
+OOMPolicy=stop
+LimitNOFILE=524288
+
+[Install]
+WantedBy=multi-user.target

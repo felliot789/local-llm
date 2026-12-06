@@ -25,6 +25,33 @@ utilization history in memory. AMD GPU readings come from the driver. CPU and
 DRAM power readings depend on readable Linux RAPL counters. Wall power
 requires a separate meter.
 
+## Qwen4 context pool
+
+Point the dashboard at the private origin of the Qwen4 llama-server. Use a
+loopback address on the model host or the local end of an SSH tunnel.
+
+```sh
+python3 monitor/server.py --port 18790 --qwen4-url http://127.0.0.1:8080
+```
+
+Open [Context pool](http://127.0.0.1:18790/context). For queue and cache
+counters and the **Clear slot cache** action, add `--qwen4-key-file` with the
+runner's bearer key file. The runner needs `--metrics` and `--slot-save-path`
+pointing to a private writable directory. Keep those management routes on
+the private connection. The dashboard clears a single idle slot with an
+empty queue, and the runner defers an erase if generation starts first.
+The meter uses the runner's KV cache counter. The clear confirmation reports
+the number of prompt tokens erased, which can differ from the KV cache count.
+The dashboard sends no prompt text to the browser. When you continue the chat,
+the harness submits its current context again.
+
+To publish the context pool through an HTTPS reverse proxy, also pass
+`--qwen4-public-origin https://<public-host>`. Forward only `/context`,
+`/context/style.css`, `/context/app.js`, `/context/status`, and `/context/clear`
+with the original Host and `X-Forwarded-Proto: https`. The public page shows
+aggregate slot telemetry. The clear action requires the existing Qwen4 API
+key, which the browser sends only for that request.
+
 ## Addresses and access
 
 | Access | Dashboard | Runner API base URL |

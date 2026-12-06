@@ -1,0 +1,14 @@
+[Unit]
+Description=Qwen4 context pool dashboard
+After=qwen4-q5.service
+Wants=qwen4-q5.service
+
+[Service]
+User=civo
+EnvironmentFile=/etc/qwen4/qwen4.env
+ExecStart=/usr/bin/python3 /opt/local-llm/monitor/server.py --port 18790 --qwen4-url http://127.0.0.1:8080 --qwen4-key-file /run/qwen4-q5/api.key --qwen4-public-origin https://${QWEN4_PUBLIC_HOST}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

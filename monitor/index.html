@@ -15,6 +15,7 @@
       <nav aria-label="Dashboard">
         <a href="#hardware">Hardware</a>
         <a id="chat-api-nav" href="#chat-api" hidden>API</a>
+        <a id="context-pool-nav" href="/context" hidden>Context pool</a>
         <a href="#runner">GGUF runner</a>
       </nav>
       <span id="connection" class="status" data-state="loading" role="status">Connecting</span>
@@ -135,6 +136,34 @@
       </div>
     </section>
 
+    <section id="context-pool" aria-labelledby="context-pool-heading" hidden>
+      <div class="section-heading">
+        <div>
+          <h2 id="context-pool-heading">Qwen4 context pool</h2>
+          <p class="muted">Live slot activity, cached tokens, and waiting requests.</p>
+        </div>
+        <span id="context-pool-state" class="status" data-state="loading" role="status">Connecting</span>
+      </div>
+      <div class="context-pool-panel">
+        <p id="context-pool-note" class="muted">Reading Qwen4 slot status…</p>
+        <ul id="context-slots" class="context-slots" aria-label="Inference slots"></ul>
+        <div id="context-pool-details" class="context-pool-details" hidden>
+          <div class="context-cache">
+            <div class="context-cache-reading"><span id="context-cache-label">KV cache tokens</span> <strong id="context-cached"></strong></div>
+            <progress id="context-cache-meter" aria-labelledby="context-cache-label" hidden></progress>
+            <div id="context-cache-scale" class="context-cache-scale" aria-hidden="true" hidden>
+              <span>0</span><span id="context-cache-mid"></span><span id="context-cache-max"></span>
+            </div>
+          </div>
+          <div class="context-pool-footer">
+            <span class="context-queue">Queued requests <strong id="context-queued"></strong></span>
+            <button id="context-clear" class="secondary" type="button" disabled>Clear slot cache</button>
+          </div>
+          <p id="context-feedback" class="muted context-feedback" role="status"></p>
+        </div>
+      </div>
+    </section>
+
     <section id="runner" aria-labelledby="runner-heading">
       <div class="section-heading">
         <div>
@@ -192,5 +221,17 @@
       </div>
     </section>
   </main>
+  <dialog id="context-clear-dialog" aria-labelledby="context-clear-heading">
+    <form id="context-clear-form" method="dialog" autocomplete="off">
+      <h2 id="context-clear-heading">Clear slot cache?</h2>
+      <p class="muted">The next request may take longer to start.</p>
+      <label for="context-api-key">Qwen4 API key</label>
+      <input id="context-api-key" type="password" autocomplete="off" spellcheck="false" required autofocus>
+      <div class="actions">
+        <button id="context-clear-cancel" class="secondary" type="button">Cancel</button>
+        <button type="submit">Clear cache</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

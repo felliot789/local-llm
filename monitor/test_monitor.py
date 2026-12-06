@@ -4,11 +4,68 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from context_pool import Qwen4Pool, display_reading, latest_reading
 from server import Handler, active_api_model, api_base_url, model_catalog
 from telemetry import Telemetry, llama_processes
 
 
 class MonitorTest(unittest.TestCase):
+    def test_slow_qwen4_telemetry_keeps_a_marked_reading_and_blocks_cache_clear(self):
+        pool = Qwen4Pool("http://127.0.0.1:8080")
+        with patch.object(pool, "read", side_effect=TimeoutError) as read:
+            delayed = pool.snapshot(timeout=12)
+            self.assertTrue(delayed["delayed"])
+            self.assertEqual(read.call_args.kwargs["timeout"], 12)
+        previous = {"active": 0, "idle": 1, "cache_tokens": 20480, "can_clear": True, "sampled_at": 100}
+        with patch("context_pool.time.monotonic", return_value=109):
+            for reading in (previous, latest_reading(delayed, previous)):
+                display = display_reading(reading)
+                self.assertTrue(display["delayed"])
+                self.assertFalse(display["can_clear"])
+                self.assertEqual(display["cache_tokens"], 20480)
+                self.assertEqual(display["age_seconds"], 9)
+
+    def test_public_context_origin_exposes_only_the_context_pool(self):
+        pool = Qwen4Pool("http://127.0.0.1:8080", "test-key")
+        handler = Handler.__new__(Handler)
+        handler.server = SimpleNamespace(
+            origins={}, model_hosts=set(), qwen4_public_host="pool.example.test",
+            qwen4_public_origin="https://pool.example.test", qwen4_pool=pool,
+            snapshot={"updated": 123, "host": "private"},
+            qwen4_slots={"active": 1, "slots": [{"id": 0, "capacity": 131072, "request_id": 9, "prompt": "private"}]},
+        )
+        handler.headers = {"Host": "pool.example.test", "X-Forwarded-Proto": "https"}
+        handler.json = Mock()
+        handler.path = "/context/status"
+        handler.do_GET()
+        handler.json.assert_called_with({"updated": 123, "qwen4_slots": {
+            "active": 1, "slots": [{"id": 0, "capacity": 131072}],
+        }})
+        handler.path = "/api/live"
+        handler.do_GET()
+        handler.json.assert_called_with({"error": "Page not found."}, 404)
+        handler.path = "/context/clear"
+        handler.do_POST()
+        self.assertEqual(handler.json.call_args.args[1], 401)
+        self.assertFalse(pool.authorizes("Bearer wrong-key"))
+        self.assertTrue(pool.authorizes("Bearer test-key"))
+
+    def test_qwen4_pool_only_exposes_counters_and_clears_when_idle(self):
+        pool = Qwen4Pool("http://127.0.0.1:8080", "example-key")
+        health = (200, b'{"slots_processing":0,"slots_idle":1,"slots":[{"id":0,"n_ctx":131072,'
+                  b'"state":0,"id_task":92,"prompt":"private prompt"}]}')
+        with patch.object(pool, "read") as read:
+            read.side_effect = [health, (200, b"llamacpp:requests_deferred 1\n")]
+            self.assertEqual(pool.clear()[1], 409)
+            self.assertEqual(read.call_count, 2)
+            read.side_effect = [health, (200, b"llamacpp:requests_deferred 0\nllamacpp:kv_cache_tokens 92\n")]
+            summary = pool.snapshot()
+            self.assertEqual(summary["slots"], [{"id": 0, "capacity": 131072, "request_id": None}])
+            self.assertEqual(summary["cache_tokens"], 92)
+            read.side_effect = [health, (200, b"llamacpp:requests_deferred 0\n"), (200, b'{"n_erased":92}')]
+            self.assertEqual(pool.clear(), ({"erased": 92}, 200))
+            read.assert_called_with("POST", "/slots/0?action=erase", timeout=4)
+
     def test_api_model_discovery_keeps_the_configured_url_prefix(self):
         base_url = api_base_url("https://node.example.ts.net/local-llm/v1/")
         with patch("server.HTTPConnection") as connect:

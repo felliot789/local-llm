@@ -1,6 +1,9 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+const contextView = document.body.dataset.view === "context";
+const publicContext = document.body.dataset.public === "true";
+if (contextView) document.title = "Qwen4 context pool";
 const charts = ["cpu", "gpu", "ram"].map((name) => $(name + "-chart"));
 const labels = { idle: "Idle", loading: "Loading", ready: "Ready", stopping: "Stopping", failed: "Failed" };
 const busyStates = new Set(["loading", "ready", "stopping"]);
@@ -11,6 +14,8 @@ let runner;
 let connected = false;
 let pending = false;
 let revision = 0;
+let contextPool;
+let clearingCache = false;
 
 function put(id, text) {
   const node = $(id);
@@ -197,11 +202,68 @@ function showChatApi(api) {
   }
 }
 
-async function request(url, body) {
+function showContextPool(data) {
+  contextPool = data;
+  $("context-pool").hidden = $("context-pool-nav").hidden = !data;
+  if (!data) return;
+  const { active, idle, slots, error, cache_tokens, queued, delayed, age_seconds } = data;
+  const ready = Number.isInteger(active) && Number.isInteger(idle);
+  const state = delayed ? "loading" : error ? "failed" : ready ? "ready" : "loading";
+  const label = delayed ? "Telemetry delayed" : error ? "Unavailable" : ready ? `${active} active · ${idle} idle` : "Connecting";
+  status("context-pool-state", state, label);
+  let note = error || (ready ? (slots?.length ? "" : "Slot details unavailable.") : "Reading Qwen4 slot status…");
+  if (delayed) note = ready ? `Last slot reading ${age_seconds}s ago.` : "Waiting for the runner’s telemetry.";
+  put("context-pool-note", note);
+  $("context-pool-note").hidden = !note;
+  $("context-slots").replaceChildren(...(slots ?? []).map(({ id, capacity, request_id }) => {
+    const item = document.createElement("li");
+    const name = document.createElement("strong");
+    const detail = document.createElement("span");
+    name.textContent = `Inference slot ${id + 1}` + (request_id != null ? ` · Request ${request_id}` : "");
+    detail.textContent = `${capacity.toLocaleString()} token capacity`;
+    item.append(name, detail);
+    return item;
+  }));
+  $("context-pool-details").hidden = !ready;
+  $("context-clear").hidden = !data.control_configured;
+  $("context-clear").disabled = clearingCache || !data.can_clear || (queued ?? 0) > 0;
+  const capacity = (slots ?? []).reduce((sum, slot) => sum + slot.capacity, 0);
+  const meter = $("context-cache-meter");
+  meter.hidden = !Number.isInteger(cache_tokens) || !capacity;
+  $("context-cache-scale").hidden = meter.hidden;
+  if (!meter.hidden) {
+    meter.max = capacity;
+    meter.value = cache_tokens;
+    put("context-cache-mid", Math.floor(capacity / 2).toLocaleString());
+    put("context-cache-max", capacity.toLocaleString());
+  }
+  put("context-cached", Number.isInteger(cache_tokens) ? cache_tokens.toLocaleString() : "Unavailable");
+  put("context-queued", Number.isInteger(queued) ? queued.toLocaleString() : "Unavailable");
+}
+
+async function clearSlotCache(key) {
+  if (clearingCache || !contextPool?.can_clear || (contextPool.queued ?? 0) > 0) return;
+  clearingCache = true;
+  $("context-clear").disabled = true;
+  $("context-feedback").dataset.error = "false";
+  put("context-feedback", "Clearing slot cache…");
+  try {
+    const headers = publicContext ? { Authorization: `Bearer ${key}` } : {};
+    const { erased } = await request("/context/clear", {}, headers);
+    put("context-feedback", `Cleared ${erased.toLocaleString()} cached tokens.`);
+  } catch (error) {
+    $("context-feedback").dataset.error = "true";
+    put("context-feedback", error.message);
+  } finally {
+    clearingCache = false;
+  }
+}
+
+async function request(url, body, headers) {
   const options = { signal: AbortSignal.timeout(6000) };
   if (body != null) {
     options.method = "POST";
-    options.headers = { "Content-Type": "application/json" };
+    options.headers = { "Content-Type": "application/json", ...headers };
     options.body = JSON.stringify(body);
   }
   const response = await fetch(url, options);
@@ -240,20 +302,24 @@ async function loadModels() {
 async function poll() {
   const current = revision;
   try {
-    const data = await request("/api/live");
+    const data = await request(contextView ? "/context/status" : "/api/live");
     const fresh = Date.now() - data.updated * 1000 < 8000;
     const reconnected = fresh && !connected;
     connected = fresh;
     status("connection", fresh ? "ready" : "failed", fresh ? "Live" : "Reading delayed");
     telemetry = data;
-    hardware(data);
-    showChatApi(data.chat_api);
-    if (current === revision && !pending) showRunner(data.runner);
-    if (reconnected && models.length === 0 && !$("refresh").disabled) loadModels();
+    showContextPool(fresh ? data.qwen4_slots : data.qwen4_slots && { error: "Dashboard readings are delayed." });
+    if (!contextView) {
+      hardware(data);
+      showChatApi(data.chat_api);
+      if (current === revision && !pending) showRunner(data.runner);
+      if (reconnected && models.length === 0 && !$("refresh").disabled) loadModels();
+    }
   } catch {
     connected = false;
     status("connection", "failed", "Disconnected");
     status("chat-api-state", "failed", "Status unavailable");
+    if (!$("context-pool").hidden) showContextPool({ error: "Dashboard connection lost." });
     updateControls();
   } finally {
     setTimeout(poll, 2000);
@@ -288,6 +354,19 @@ $("launch").addEventListener("submit", (event) => {
 });
 $("stop").addEventListener("click", () => action("/api/stop", {}));
 $("refresh").addEventListener("click", loadModels);
+const clearDialog = $("context-clear-dialog");
+$("context-clear").addEventListener("click", () => {
+  if (publicContext) clearDialog.showModal();
+  else if (window.confirm("Clear the shared Qwen4 slot cache? The next request may take longer to start.")) clearSlotCache();
+});
+$("context-clear-cancel").addEventListener("click", () => clearDialog.close());
+clearDialog.addEventListener("close", () => $("context-clear-form").reset());
+$("context-clear-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const key = $("context-api-key").value.trim();
+  clearDialog.close();
+  if (key) clearSlotCache(key);
+});
 $("model").addEventListener("change", updateControls);
 $("layers").addEventListener("input", updateControls);
 for (const id of ["chat-api-url", "chat-api-model"]) {
@@ -295,5 +374,5 @@ for (const id of ["chat-api-url", "chat-api-model"]) {
 }
 const resize = new ResizeObserver(() => charts.forEach(draw));
 for (const chart of charts) resize.observe(chart);
-loadModels();
+if (!contextView) loadModels();
 poll();

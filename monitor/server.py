@@ -17,6 +17,7 @@ from threading import Event, Lock, Thread
 import time
 from urllib.parse import urlsplit
 
+from context_pool import Qwen4Pool, display_reading, latest_reading
 from telemetry import INTERVAL, Telemetry
 
 
@@ -26,6 +27,7 @@ ASSETS = {
     "/style.css": ("style.css", "text/css"),
     "/app.js": ("app.js", "text/javascript"),
 }
+CONTEXT_ASSETS = {f"/context{path}": ASSETS[path] for path in ("/style.css", "/app.js")}
 LOOPBACK = "127.0.0.1"
 TAILNET_HTTP_DASHBOARD = 8789
 TAILNET_HTTP_MODEL = 8788
@@ -219,7 +221,8 @@ class Runner:
 
 
 class Monitor(ThreadingHTTPServer):
-    def __init__(self, port, runner, tailnet_host=None, tailnet_ip=None, api_base_url=None):
+    def __init__(self, port, runner, tailnet_host=None, tailnet_ip=None, api_base_url=None,
+                 qwen4_pool=None, qwen4_public_origin=None):
         super().__init__((LOOPBACK, port), Handler)
         self.runner = runner
         self.origins = {f"{host}:{port}": f"http://{host}:{port}" for host in (LOOPBACK, "localhost")}
@@ -240,6 +243,16 @@ class Monitor(ThreadingHTTPServer):
         self.snapshot = self.telemetry.sample()
         self.stopped = Event()
         self.chat_api = {"base_url": api_base_url, "model": None, "checked": False} if api_base_url else None
+        self.qwen4_pool = qwen4_pool
+        self.qwen4_slots = {} if qwen4_pool else None
+        self.qwen4_public_origin = qwen4_public_origin
+        self.qwen4_public_host = urlsplit(qwen4_public_origin).netloc if qwen4_public_origin else None
+
+    def sample_qwen4(self):
+        while not self.stopped.is_set():
+            # Telemetry requests can wait behind a long inference batch.
+            self.qwen4_slots = latest_reading(self.qwen4_pool.snapshot(timeout=12), self.qwen4_slots)
+            self.stopped.wait(INTERVAL)
 
     def sample_forever(self):
         next_api_check = 0
@@ -278,13 +291,18 @@ class Handler(BaseHTTPRequestHandler):
     def json(self, data, status=200):
         self.reply(json.dumps(data).encode(), "application/json", status)
 
+    def public_context(self):
+        host = getattr(self.server, "qwen4_public_host", None)
+        return host is not None and host == self.headers.get("Host")
+
     def check_origin(self):
-        origin = self.server.origins.get(self.headers.get("Host"))
+        origin = (self.server.qwen4_public_origin if self.public_context()
+                  else self.server.origins.get(self.headers.get("Host")))
         if origin is None:
             self.json({"error": "Use the configured dashboard address."}, 403)
             return False
         if origin.startswith("https://") and self.headers.get("X-Forwarded-Proto") != "https":
-            self.json({"error": "Use Tailscale Serve over HTTPS."}, 403)
+            self.json({"error": "Use the dashboard HTTPS address."}, 403)
             return False
         if self.headers.get("Origin") not in (None, origin):
             self.json({"error": "The request must come from the same origin."}, 403)
@@ -345,10 +363,36 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.check_origin():
             return
-        if self.headers["Host"] in self.server.model_hosts:
+        public = self.public_context()
+        if not public and self.headers["Host"] in self.server.model_hosts:
             self.proxy_model()
+            return
+        if self.path == "/context" and self.server.qwen4_pool:
+            page = (STATIC / "index.html").read_bytes()
+            view = b'<body data-view="context" data-public="true">' if public else b'<body data-view="context">'
+            page = page.replace(b"<body>", view, 1)
+            for path in CONTEXT_ASSETS:
+                page = page.replace(f'="{path.removeprefix("/context")}"'.encode(), f'="{path}"'.encode(), 1)
+            self.reply(page, "text/html")
+        elif self.path in CONTEXT_ASSETS and self.server.qwen4_pool:
+            filename, content_type = CONTEXT_ASSETS[self.path]
+            self.reply((STATIC / filename).read_bytes(), content_type)
+        elif self.path == "/context/status" and self.server.qwen4_pool:
+            slots = display_reading(self.server.qwen4_slots)
+            if public:
+                fields = ("active", "idle", "cache_tokens", "queued", "can_clear", "control_configured",
+                          "error", "delayed", "age_seconds")
+                slots = {key: slots[key] for key in fields if key in slots} | {"slots": [
+                    {"id": slot["id"], "capacity": slot["capacity"]} for slot in slots.get("slots", [])
+                ]}
+            self.json({"updated": self.server.snapshot["updated"], "qwen4_slots": slots})
+        elif public:
+            self.json({"error": "Page not found."}, 404)
         elif self.path == "/api/live":
-            self.json({**self.server.snapshot, "runner": self.runner_status(), "chat_api": self.server.chat_api})
+            self.json({
+                **self.server.snapshot, "runner": self.runner_status(), "chat_api": self.server.chat_api,
+                "qwen4_slots": display_reading(self.server.qwen4_slots),
+            })
         elif self.path == "/api/models":
             self.json(model_catalog(self.server.runner.roots))
         elif self.path in ASSETS:
@@ -360,10 +404,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.check_origin():
             return
+        public = self.public_context()
+        if public:
+            if self.path != "/context/clear" or not self.server.qwen4_pool:
+                self.json({"error": "Page not found."}, 404)
+                return
+            if not self.server.qwen4_pool.authorizes(self.headers.get("Authorization", "")):
+                self.json({"error": "Enter your Qwen4 API key to clear the slot cache."}, 401)
+                return
         if self.headers["Host"] in self.server.model_hosts:
             self.proxy_model()
             return
-        if self.path not in ("/api/start", "/api/stop"):
+        if self.path not in ("/api/start", "/api/stop", "/api/context-pool/clear", "/context/clear"):
             self.json({"error": "Page not found."}, 404)
             return
         if self.headers.get_content_type() != "application/json":
@@ -380,6 +432,14 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"error": "Invalid request body."}, 400)
             return
 
+        if self.path in ("/api/context-pool/clear", "/context/clear"):
+            if not self.server.qwen4_pool:
+                self.json({"error": "Qwen4 monitoring is disabled."}, 404)
+                return
+            data, response_status = self.server.qwen4_pool.clear()
+            self.json(data, response_status)
+            return
+
         runner = self.server.runner
         try:
             if self.path == "/api/start":
@@ -392,6 +452,9 @@ class Handler(BaseHTTPRequestHandler):
         self.json(self.runner_status())
 
     def do_HEAD(self):
+        if self.public_context():
+            self.do_GET()
+            return
         if not self.check_origin():
             return
         if self.headers["Host"] in self.server.model_hosts:
@@ -421,6 +484,26 @@ def api_base_url(value):
     raise argparse.ArgumentTypeError("enter an HTTP or HTTPS base URL ending in /v1 with no credentials")
 
 
+def qwen4_origin(value):
+    try:
+        url = urlsplit(value)
+        if (
+            url.scheme in ("http", "https") and url.hostname and url.username is None
+            and url.path in ("", "/") and not url.query and not url.fragment and url.port != 0
+        ):
+            return url.geturl()
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("enter the private Qwen4 server origin without a path or credentials")
+
+
+def qwen4_public_origin(value):
+    origin = qwen4_origin(value).rstrip("/")
+    if urlsplit(origin).scheme != "https":
+        raise argparse.ArgumentTypeError("the public context pool origin must use HTTPS")
+    return origin
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=port_number, default=8790)
@@ -433,6 +516,12 @@ def main():
                         help="Tailscale IPv4 for direct access on TCP ports 8789 and 8788")
     parser.add_argument("--api-base-url", type=api_base_url,
                         help="URL for an existing no-key OpenAI-compatible server to display on the dashboard")
+    parser.add_argument("--qwen4-url", type=qwen4_origin,
+                        help="private Qwen4 llama-server origin, such as the local end of an SSH tunnel")
+    parser.add_argument("--qwen4-key-file", type=Path,
+                        help="llama-server API key file, enabling cache control and metrics")
+    parser.add_argument("--qwen4-public-origin", type=qwen4_public_origin,
+                        help="external HTTPS origin of the context pool when served through a reverse proxy")
     args = parser.parse_args()
     if args.model_port == args.port:
         parser.error("the dashboard and model ports must be different")
@@ -447,14 +536,28 @@ def main():
             parser.error("the two direct TCP ports must differ from the HTTPS Serve ports")
     roots = list(dict.fromkeys(p.expanduser().resolve() for p in [Path.home() / "models", *args.models_dir]))
     runner = Runner(find_llama(args.llama_server), args.model_port, roots)
+    qwen4_key = None
+    if args.qwen4_public_origin and not args.qwen4_url:
+        parser.error("--qwen4-public-origin requires --qwen4-url")
+    if args.qwen4_key_file:
+        if not args.qwen4_url:
+            parser.error("--qwen4-key-file requires --qwen4-url")
+        try:
+            qwen4_key = next(line.strip() for line in args.qwen4_key_file.expanduser().read_text().splitlines() if line.strip())
+        except (OSError, UnicodeError, StopIteration):
+            parser.error("the Qwen4 key file must be readable and contain a bearer key")
+    pool = Qwen4Pool(args.qwen4_url, qwen4_key) if args.qwen4_url else None
 
     def shutdown(*_):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, shutdown)
-    with Monitor(args.port, runner, args.tailnet_host, args.tailnet_ip, args.api_base_url) as monitor:
+    with Monitor(args.port, runner, args.tailnet_host, args.tailnet_ip, args.api_base_url,
+                 pool, args.qwen4_public_origin) as monitor:
         print(f"Open http://{LOOPBACK}:{args.port}", flush=True)
         Thread(target=monitor.sample_forever, daemon=True).start()
+        if pool:
+            Thread(target=monitor.sample_qwen4, daemon=True).start()
         try:
             monitor.serve_forever()
         except KeyboardInterrupt:

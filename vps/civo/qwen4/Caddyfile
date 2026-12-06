@@ -1,0 +1,59 @@
+{
+	admin off
+	persist_config off
+	default_sni {$QWEN4_PUBLIC_HOST}
+}
+
+https://{$QWEN4_PUBLIC_HOST} {
+	tls {
+		issuer acme https://acme-v02.api.letsencrypt.org/directory {
+			profile shortlived
+		}
+	}
+
+	@api path /v1/models /v1/completions /v1/chat/completions /v1/responses
+	handle @api {
+		@authorized header Authorization "Bearer {$LLAMA_API_KEY}"
+		route {
+			reverse_proxy @authorized 127.0.0.1:8080
+			header WWW-Authenticate "Bearer"
+			header Content-Type application/json
+			respond `{"error":{"message":"Invalid API Key","type":"authentication_error","code":401}}` 401
+		}
+	}
+
+	@contextPool path /context /context/style.css /context/app.js /context/status /context/clear
+	handle @contextPool {
+		reverse_proxy 127.0.0.1:18790 {
+			header_up Host {$QWEN4_PUBLIC_HOST}
+		}
+	}
+
+	@slotHealth {
+		path /health
+		query include_slots=*
+	}
+	handle @slotHealth {
+		respond 404
+	}
+	@internal path /slots /slots/* /metrics /list /delete_prompt /rename_prompt
+	handle @internal {
+		respond 404
+	}
+
+	@searchUI {
+		path /
+		query search=1
+	}
+	handle @searchUI {
+		root * /var/lib/caddy/qwen-web-search
+		rewrite * /index.html
+		file_server {
+			precompressed gzip
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8080
+	}
+}

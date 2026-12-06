@@ -25,6 +25,9 @@ clients can use `http://127.0.0.1:8791/v1`. [Open the local dashboard](http://12
 - **`modal/`** contains the optional cloud deployment, Rust controller, streaming
   gateway, and benchmark. Use these tools when you want to run Qwen on Modal.
   [Modal setup and benchmarks](modal/README.md)
+- **`vps/civo/qwen4/`** contains the CPU runner build, model preparation,
+  systemd units, HTTPS routes, and public context pool deployment for Civo.
+  [Civo Qwen4 setup](vps/civo/qwen4/README.md)
 
 ## Checks
 
